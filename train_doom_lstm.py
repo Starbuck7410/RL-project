@@ -166,9 +166,11 @@ class DoomCampaignEnv(gym.Env):
         [1, 0, 0, 1, 0, 0, 0, 0, 1],  # 5: Run forward + turn right
         [0, 0, 0, 0, 1, 0, 0, 0, 1],  # 6: Strafe left
         [0, 0, 0, 0, 0, 1, 0, 0, 1],  # 7: Strafe right
-        [0, 0, 0, 0, 0, 0, 1, 0, 0],  # 8: Shoot
-        [1, 0, 0, 0, 0, 0, 1, 0, 1],  # 9: Run forward + shoot
-        [1, 0, 0, 0, 0, 0, 0, 1, 0],  # 10: Move forward + USE (doors / exit)
+        [0, 0, 0, 0, 1, 0, 1, 0, 1],  # 8: Strafe left and shoot
+        [0, 0, 0, 0, 0, 1, 1, 0, 1],  # 9: Strafe right and shoot
+        [0, 0, 0, 0, 0, 0, 1, 0, 0],  # 10: Shoot
+        [1, 0, 0, 0, 0, 0, 1, 0, 1],  # 11: Run forward + shoot
+        [1, 0, 0, 0, 0, 0, 0, 1, 0],  # 12: Move forward + USE (doors / exit)
     ]
     self.action_space = spaces.Discrete(len(self.action_list))
 
@@ -318,21 +320,8 @@ class DoomCampaignEnv(gym.Env):
           "attack_ready": 0.0,
       }
       if self.game.is_player_dead():
-        return (
-            self._get_obs(terminal_stats),
-            -100.0,
-            True,
-            False,
-            {"outcome": "died"},
-        )
-      return (
-          self._get_obs(terminal_stats),
-          500.0,
-          True,
-          False,
-          {"outcome": "level_cleared"},
-      )
-
+        return self._get_obs(terminal_stats), -1.0, True, False, {"outcome": "died"}
+      return self._get_obs(terminal_stats), 5.0, True, False, {"outcome": "level_cleared"}
     curr = self._read_stats()
     # Halved per-step time penalty to match frame_skip=2 (2x decision rate)
     reward = -0.005
@@ -386,15 +375,14 @@ class DoomCampaignEnv(gym.Env):
         reward += 10.0
         self.door_bonus_cooldown = 50
 
-    self.prev_stats = curr
-
     info = {
         "kills": curr["kills"],
         "tiles_explored": len(self.visited_tiles),
         "health": curr["health"],
         "armor": curr["armor"],
     }
-    return self._get_obs(curr), float(reward), terminated, truncated, info
+    self.prev_stats = curr
+    return self._get_obs(curr), float(reward * 0.01), terminated, truncated, info
 
   def close(self):
     self.game.close()
@@ -407,6 +395,7 @@ def make_env(wad_path: str, map_name: str, render_mode: str | None = None):
         map_name=map_name,
         render_mode=render_mode,
         frame_skip=2,
+        max_steps=2000,  # Was 9000 (~8.5 min) -> now ~1.9 min so episodes reset frequently
     )
 
   return _init
@@ -447,13 +436,15 @@ def train(
   model = RecurrentPPO(
       "MultiInputLstmPolicy",
       train_env,
-      learning_rate=2.5e-4,
-      n_steps=512,
+      learning_rate=3e-4,
+      n_steps=1024,        # ~58s per env per rollout instead of ~29s
       batch_size=256,
       n_epochs=4,
-      gamma=0.995,
+      gamma=0.99,
       gae_lambda=0.95,
-      ent_coef=0.02,
+      ent_coef=0.01,       # Lets entropy drop below -2.37 once kills/tiles are found
+      vf_coef=0.25,        # Prevents critic updates from dominating the shared CNN
+      max_grad_norm=0.5,
       policy_kwargs=policy_kwargs,
       device="cuda",
       verbose=1,
