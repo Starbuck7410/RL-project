@@ -1,0 +1,8 @@
+--extra-index-url https://download.pytorch.org/whl/cu126
+
+torch
+numpy<2
+vizdoom
+gymnasium
+stable-baselines3[extra]
+opencv-python-headless
