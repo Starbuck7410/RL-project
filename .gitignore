@@ -3,3 +3,4 @@ _vizdoom.ini
 .venv
 _vizdoom
 DOOM.WAD
+*.zip

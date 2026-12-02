@@ -1,5 +1,20 @@
-import argparse
+from collections.abc import Sequence
+import faulthandler
 import os
+import struct
+import time
+
+faulthandler.enable()
+
+# Set BEFORE importing vizdoom or torch
+os.environ["OMP_NUM_THREADS"] = "1"
+os.environ["MKL_NUM_THREADS"] = "1"
+os.environ.setdefault("SDL_VIDEODRIVER", "x11")
+os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
+
+# Import vizdoom BEFORE torch to prevent C++ / OpenMP / GL symbol clashes
+import vizdoom as vzd
+import argparse
 import gymnasium as gym
 from gymnasium import spaces
 import numpy as np
@@ -9,7 +24,46 @@ from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
 from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv
 import torch as th
 import torch.nn as nn
-import vizdoom as vzd
+
+SECRET_MAPS = {"E1M9", "E2M9", "E3M9", "E4M9", "MAP31", "MAP32"}
+
+
+def discover_wad_maps(wad_path: str, include_secrets: bool = True) -> list[str]:
+  """Reads the WAD lump directory and returns all playable map names in order."""
+  if not os.path.exists(wad_path):
+    raise FileNotFoundError(
+        f"Could not find '{wad_path}'. Provide a valid WAD path or pass"
+        " --bundled to use Freedoom."
+    )
+
+  with open(wad_path, "rb") as f:
+    header = f.read(12)
+    if len(header) < 12:
+      raise ValueError(f"Invalid or truncated WAD file: {wad_path}")
+    magic, num_lumps, dir_offset = struct.unpack("<4sii", header)
+    if magic not in (b"IWAD", b"PWAD"):
+      raise ValueError(f"File is not a valid IWAD/PWAD: {wad_path}")
+
+    f.seek(dir_offset)
+    dir_bytes = f.read(num_lumps * 16)
+
+  lump_names = []
+  for i in range(0, len(dir_bytes), 16):
+    _, _, raw_name = struct.unpack("<ii8s", dir_bytes[i : i + 16])
+    name = raw_name.split(b"\x00", 1)[0].decode("ascii", errors="ignore").upper()
+    lump_names.append(name)
+
+  # Every playable Doom / Doom II map marker is immediately followed by THINGS
+  maps = []
+  for idx in range(len(lump_names) - 1):
+    if lump_names[idx + 1] == "THINGS":
+      map_name = lump_names[idx]
+      if include_secrets or map_name not in SECRET_MAPS:
+        maps.append(map_name)
+
+  if not maps:
+    raise ValueError(f"No playable maps found inside '{wad_path}'.")
+  return maps
 
 
 def verify_cuda():
@@ -71,7 +125,9 @@ class DoomMultiModalExtractor(BaseFeaturesExtractor):
         nn.ReLU(),
         nn.Conv2d(32, 64, kernel_size=4, stride=2, padding=0),
         nn.ReLU(),
-        nn.Conv2d(64, 64, kernel_size=3, stride=1, padding=0),
+        nn.Conv2d(64, 128, kernel_size=3, stride=2, padding=0),
+        nn.ReLU(),
+        nn.Conv2d(128, 128, kernel_size=3, stride=1, padding=0),
         nn.ReLU(),
         nn.Flatten(),
     )
@@ -100,27 +156,47 @@ class DoomMultiModalExtractor(BaseFeaturesExtractor):
 
 
 class DoomCampaignEnv(gym.Env):
-  """Multimodal Gymnasium environment for Doom E1M1 / Freedoom MAP01."""
+  """Multimodal Gymnasium environment supporting single or multi-level Doom training."""
 
   metadata = {"render_modes": ["human", "rgb_array"], "render_fps": 35}
 
   def __init__(
       self,
       wad_path: str = "DOOM.WAD",
-      map_name: str = "E1M1",
+      maps: Sequence[str] | str = "E1M1",
+      map_mode: str = "random",
       render_mode: str | None = None,
       frame_skip: int = 2,
-      max_steps: int = 9000,
+      max_steps: int = 2000,
       tile_size: float = 128.0,
       obs_height: int = 120,
       obs_width: int = 160,
   ):
     super().__init__()
-    if not os.path.exists(wad_path):
-      raise FileNotFoundError(
-          f"Could not find '{wad_path}'. Provide a valid WAD path or pass"
-          " --bundled to use Freedoom MAP01."
+    available_maps = discover_wad_maps(wad_path, include_secrets=True)
+
+    if isinstance(maps, str):
+      requested_maps = [maps.upper()]
+    else:
+      requested_maps = [m.upper() for m in maps]
+
+    if not requested_maps:
+      raise ValueError("At least one map must be provided.")
+
+    invalid = [m for m in requested_maps if m not in available_maps]
+    if invalid:
+      raise ValueError(
+          f"Map(s) {invalid} not found in '{wad_path}'. Available maps:"
+          f" {available_maps}"
       )
+
+    if map_mode not in ("random", "round_robin"):
+      raise ValueError("map_mode must be 'random' or 'round_robin'.")
+
+    self.maps = requested_maps
+    self.map_mode = map_mode
+    self.current_map = self.maps[0]
+    self._map_index = 0
 
     self.render_mode = render_mode
     self.frame_skip = frame_skip
@@ -131,7 +207,7 @@ class DoomCampaignEnv(gym.Env):
 
     self.game = vzd.DoomGame()
     self.game.set_doom_game_path(wad_path)
-    self.game.set_doom_map(map_name)
+    self.game.set_doom_map(self.current_map)
     self.game.set_doom_skill(2)
 
     # Render at 320x240 (exact 2x multiple of 160x120 for clean area downsampling)
@@ -141,6 +217,8 @@ class DoomCampaignEnv(gym.Env):
     self.game.set_render_crosshair(True)
     self.game.set_window_visible(render_mode == "human")
     self.game.set_mode(vzd.Mode.PLAYER)
+    if render_mode == "human":
+      self.game.add_game_args("-nosound +vid_renderer 0")
 
     self.buttons = [
         vzd.Button.MOVE_FORWARD,
@@ -211,6 +289,15 @@ class DoomCampaignEnv(gym.Env):
 
     self._reset_tracking()
 
+  def _select_next_map(self) -> str:
+    if len(self.maps) == 1:
+      return self.maps[0]
+    if self.map_mode == "round_robin":
+      chosen = self.maps[self._map_index % len(self.maps)]
+      self._map_index += 1
+      return chosen
+    return str(self.np_random.choice(self.maps))
+
   def _reset_tracking(self):
     self.step_count = 0
     self.visited_tiles = set()
@@ -268,7 +355,6 @@ class DoomCampaignEnv(gym.Env):
           (self.obs_height, self.obs_width, 3), dtype=np.uint8
       )
     else:
-      # Exact 2x area downsampling from (240, 320, 3) -> (120, 160, 3)
       raw = state.screen_buffer
       downsampled = (
           raw.reshape(self.obs_height, 2, self.obs_width, 2, 3)
@@ -290,6 +376,8 @@ class DoomCampaignEnv(gym.Env):
     if seed is not None:
       self.game.set_seed(seed)
 
+    self.current_map = self._select_next_map()
+    self.game.set_doom_map(self.current_map)
     self.game.new_episode()
     self._reset_tracking()
 
@@ -297,14 +385,24 @@ class DoomCampaignEnv(gym.Env):
     start_tile = self._get_tile(self.prev_stats["x"], self.prev_stats["y"])
     self.visited_tiles.add(start_tile)
 
-    return self._get_obs(self.prev_stats), {}
+    return self._get_obs(self.prev_stats), {"map": self.current_map}
 
   def step(self, action: int):
     self.step_count += 1
     chosen_buttons = self.action_list[action]
     used_door_action = chosen_buttons[7] == 1
 
-    self.game.make_action(chosen_buttons, self.frame_skip)
+    if self.render_mode == "human":
+      for _ in range(self.frame_skip):
+        t0 = time.perf_counter()
+        self.game.make_action(chosen_buttons, 1)
+        if self.game.is_episode_finished():
+          break
+        remaining = (1.0 / 35.0) - (time.perf_counter() - t0)
+        if remaining > 0:
+          time.sleep(remaining)
+    else:
+      self.game.make_action(chosen_buttons, self.frame_skip)
 
     terminated = self.game.is_episode_finished()
     truncated = self.step_count >= self.max_steps
@@ -320,10 +418,22 @@ class DoomCampaignEnv(gym.Env):
           "attack_ready": 0.0,
       }
       if self.game.is_player_dead():
-        return self._get_obs(terminal_stats), -1.0, True, False, {"outcome": "died"}
-      return self._get_obs(terminal_stats), 5.0, True, False, {"outcome": "level_cleared"}
+        return (
+            self._get_obs(terminal_stats),
+            -1.0,
+            True,
+            False,
+            {"outcome": "died", "map": self.current_map},
+        )
+      return (
+          self._get_obs(terminal_stats),
+          5.0,
+          True,
+          False,
+          {"outcome": "level_cleared", "map": self.current_map},
+      )
+
     curr = self._read_stats()
-    # Halved per-step time penalty to match frame_skip=2 (2x decision rate)
     reward = -0.005
 
     # 1. Enemies killed & damage dealt
@@ -332,7 +442,7 @@ class DoomCampaignEnv(gym.Env):
         0.0, curr["damage_dealt"] - self.prev_stats["damage_dealt"]
     )
     reward += 100.0 * delta_kills
-    reward += 0.5 * delta_damage_dealt
+    reward += 2.0 * delta_damage_dealt
 
     # 2. Damage taken (-1.0 per point of health or armor lost)
     prev_pool = self.prev_stats["health"] + self.prev_stats["armor"]
@@ -357,7 +467,7 @@ class DoomCampaignEnv(gym.Env):
     reward += 0.5 * armor_gained
     reward += 2.0 * ammo_gained
 
-    # 4. Spatial exploration & door-opening bonus (scaled for frame_skip=2)
+    # 4. Spatial exploration & door-opening bonus
     if used_door_action:
       self.steps_since_use = 0
     else:
@@ -376,6 +486,7 @@ class DoomCampaignEnv(gym.Env):
         self.door_bonus_cooldown = 50
 
     info = {
+        "map": self.current_map,
         "kills": curr["kills"],
         "tiles_explored": len(self.visited_tiles),
         "health": curr["health"],
@@ -388,34 +499,61 @@ class DoomCampaignEnv(gym.Env):
     self.game.close()
 
 
-def make_env(wad_path: str, map_name: str, render_mode: str | None = None):
+def make_env(
+    wad_path: str,
+    maps: Sequence[str],
+    render_mode: str | None = None,
+    map_mode: str = "random",
+    max_steps: int = 2000,
+    seed: int | None = None,
+):
   def _init():
-    return DoomCampaignEnv(
+    env = DoomCampaignEnv(
         wad_path=wad_path,
-        map_name=map_name,
+        maps=maps,
+        map_mode=map_mode,
         render_mode=render_mode,
         frame_skip=2,
-        max_steps=2000,  # Was 9000 (~8.5 min) -> now ~1.9 min so episodes reset frequently
+        max_steps=max_steps,
     )
+    if seed is not None:
+      env.reset(seed=seed)
+    return env
 
   return _init
 
 
+def get_run_tag(maps: Sequence[str], is_all_maps: bool) -> str:
+  if is_all_maps:
+    return "all_maps"
+  if len(maps) == 1:
+    return maps[0].lower()
+  return f"{len(maps)}maps_{maps[0].lower()}_to_{maps[-1].lower()}"
+
+
 def train(
     wad_path: str,
-    map_name: str,
+    maps: Sequence[str],
+    run_tag: str,
     total_timesteps: int = 1_500_000,
     n_envs: int = 4,
+    max_steps: int = 2000,
+    base_seed: int = 42,
 ):
   verify_cuda()
 
-  # Note: No VecFrameStack needed—RecurrentPPO's LSTM handles temporal memory
-  if n_envs > 1:
-    train_env = SubprocVecEnv(
-        [make_env(wad_path, map_name, render_mode=None) for _ in range(n_envs)]
-    )
-  else:
-    train_env = DummyVecEnv([make_env(wad_path, map_name, render_mode=None)])
+  env_fns = [
+      make_env(
+          wad_path=wad_path,
+          maps=maps,
+          render_mode=None,
+          map_mode="random",
+          max_steps=max_steps,
+          seed=base_seed + rank,
+      )
+      for rank in range(n_envs)
+  ]
+  train_env = SubprocVecEnv(env_fns) if n_envs > 1 else DummyVecEnv(env_fns)
 
   policy_kwargs = dict(
       features_extractor_class=DoomMultiModalExtractor,
@@ -430,20 +568,20 @@ def train(
   checkpoint_cb = CheckpointCallback(
       save_freq=max(50_000 // n_envs, 1),
       save_path="./doom_lstm_checkpoints/",
-      name_prefix=f"rppo_{map_name.lower()}",
+      name_prefix=f"rppo_{run_tag}",
   )
 
   model = RecurrentPPO(
       "MultiInputLstmPolicy",
       train_env,
       learning_rate=3e-4,
-      n_steps=1024,        # ~58s per env per rollout instead of ~29s
+      n_steps=1024,
       batch_size=256,
       n_epochs=4,
       gamma=0.99,
       gae_lambda=0.95,
-      ent_coef=0.01,       # Lets entropy drop below -2.37 once kills/tiles are found
-      vf_coef=0.25,        # Prevents critic updates from dominating the shared CNN
+      ent_coef=0.01,
+      vf_coef=0.25,
       max_grad_norm=0.5,
       policy_kwargs=policy_kwargs,
       device="cuda",
@@ -451,24 +589,59 @@ def train(
   )
 
   print(
-      f"Training RecurrentPPO on {map_name} using {model.device} ({n_envs}"
-      " parallel envs)..."
+      f"Training RecurrentPPO on {len(maps)} map(s): {list(maps)} | "
+      f"Device: {model.device} ({n_envs} parallel envs)..."
   )
   model.learn(total_timesteps=total_timesteps, callback=checkpoint_cb)
-  model.save(f"vizdoom_{map_name.lower()}_rppo")
+  save_name = f"vizdoom_{run_tag}_rppo"
+  model.save(save_name)
+  print(f"Saved model to {save_name}.zip")
   train_env.close()
 
 
 def play(
     wad_path: str,
-    map_name: str,
+    maps: Sequence[str],
     model_path: str,
-    episodes: int = 3,
+    episodes: int | None = None,
+    max_steps: int = 2000,
 ):
-  eval_env = DummyVecEnv([make_env(wad_path, map_name, render_mode="human")])
-  model = RecurrentPPO.load(model_path, env=eval_env, device="cuda")
+  th.set_num_threads(1)
+  n_episodes = episodes if episodes is not None else max(len(maps), 3)
 
-  for ep in range(1, episodes + 1):
+  raw_env = DummyVecEnv([
+      make_env(
+          wad_path=wad_path,
+          maps=maps,
+          render_mode="human",
+          map_mode="round_robin",
+          max_steps=max_steps,
+      )
+  ])
+
+  custom_objects = {
+      "policy_kwargs": dict(
+          features_extractor_class=DoomMultiModalExtractor,
+          features_extractor_kwargs=dict(cnn_dim=384, stats_dim=64),
+          lstm_hidden_size=256,
+          n_lstm_layers=1,
+          shared_lstm=False,
+          enable_critic_lstm=True,
+          net_arch=dict(pi=[128], vf=[128]),
+      ),
+      "lr_schedule": lambda _: 3e-4,
+      "clip_range": lambda _: 0.2,
+  }
+
+  model = RecurrentPPO.load(
+      model_path,
+      env=raw_env,
+      device="cpu",
+      custom_objects=custom_objects,
+  )
+  eval_env = model.get_env()
+
+  for ep in range(1, n_episodes + 1):
     obs = eval_env.reset()
     lstm_states = None
     episode_starts = np.ones((1,), dtype=bool)
@@ -487,9 +660,10 @@ def play(
       ep_reward += float(reward[0])
       done = bool(dones[0])
 
+    ep_info = infos[0]
     print(
-        f"Episode {ep} finished | Total Reward: {ep_reward:.1f} | Info:"
-        f" {infos[0]}"
+        f"Episode {ep} ({ep_info.get('map', '?')}) finished | "
+        f"Total Reward: {ep_reward:.2f} | Info: {ep_info}"
     )
 
   eval_env.close()
@@ -501,40 +675,85 @@ if __name__ == "__main__":
       "--wad",
       type=str,
       default="DOOM.WAD",
-      help="Path to DOOM.WAD, doom1.wad, or freedoom1.wad",
+      help="Path to DOOM.WAD, doom1.wad, freedoom1.wad, or freedoom2.wad",
   )
   parser.add_argument(
       "--map",
       type=str,
-      default="E1M1",
-      help="Map name (e.g., E1M1 for Doom 1 WADs, MAP01 for freedoom2.wad)",
+      default=None,
+      help="Single map name (e.g., E1M1 or MAP01)",
+  )
+  parser.add_argument(
+      "--maps",
+      nargs="+",
+      default=None,
+      help="Subset of maps, space- or comma-separated (e.g., --maps E1M1 E1M2 E1M3)",
+  )
+  parser.add_argument(
+      "--all-maps",
+      action="store_true",
+      help="Auto-discover and use every map in the WAD",
+  )
+  parser.add_argument(
+      "--no-secrets",
+      action="store_true",
+      help="Exclude secret levels (E1M9..E4M9, MAP31, MAP32) when using --all-maps",
   )
   parser.add_argument(
       "--bundled",
       action="store_true",
-      help="Use ViZDoom's bundled freedoom2.wad on MAP01 out of the box",
+      help="Use ViZDoom's bundled freedoom2.wad out of the box",
   )
   parser.add_argument("--mode", choices=["train", "play"], default="train")
   parser.add_argument("--steps", type=int, default=1_500_000)
+  parser.add_argument("--max-steps", type=int, default=2000)
   parser.add_argument("--envs", type=int, default=4)
+  parser.add_argument("--episodes", type=int, default=None)
   parser.add_argument("--model", type=str, default=None)
+
   args = parser.parse_args()
 
   if args.bundled:
     wad_path = os.path.join(os.path.dirname(vzd.__file__), "freedoom2.wad")
-    map_name = "MAP01"
+    default_map = "MAP01"
   else:
     wad_path = args.wad
-    map_name = args.map
+    default_map = "E1M1"
 
-  model_path = args.model or f"vizdoom_{map_name.lower()}_rppo.zip"
+  if args.all_maps:
+    target_maps = discover_wad_maps(
+        wad_path, include_secrets=not args.no_secrets
+    )
+  elif args.maps:
+    # Support both "--maps E1M1 E1M2" and "--maps E1M1,E1M2"
+    target_maps = [
+        m.strip().upper()
+        for item in args.maps
+        for m in item.split(",")
+        if m.strip()
+    ]
+  elif args.map:
+    target_maps = [args.map.upper()]
+  else:
+    target_maps = [default_map]
+
+  run_tag = get_run_tag(target_maps, is_all_maps=args.all_maps)
+  model_path = args.model or f"vizdoom_{run_tag}_rppo.zip"
 
   if args.mode == "train":
     train(
         wad_path=wad_path,
-        map_name=map_name,
+        maps=target_maps,
+        run_tag=run_tag,
         total_timesteps=args.steps,
         n_envs=args.envs,
+        max_steps=args.max_steps,
     )
   else:
-    play(wad_path=wad_path, map_name=map_name, model_path=model_path)
+    play(
+        wad_path=wad_path,
+        maps=target_maps,
+        model_path=model_path,
+        episodes=args.episodes,
+        max_steps=args.max_steps,
+    )
