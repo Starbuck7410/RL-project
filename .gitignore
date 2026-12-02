@@ -3,4 +3,5 @@ _vizdoom.ini
 .venv
 _vizdoom
 DOOM.WAD
+doom_lstm_checkpoints
 *.zip
