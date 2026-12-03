@@ -434,7 +434,7 @@ class DoomCampaignEnv(gym.Env):
       )
 
     curr = self._read_stats()
-    reward = -0.005
+    reward = -0.01
 
     # 1. Enemies killed & damage dealt
     delta_kills = max(0.0, curr["kills"] - self.prev_stats["kills"])
@@ -442,7 +442,7 @@ class DoomCampaignEnv(gym.Env):
         0.0, curr["damage_dealt"] - self.prev_stats["damage_dealt"]
     )
     reward += 100.0 * delta_kills
-    reward += 2.0 * delta_damage_dealt
+    reward += 5.0 * delta_damage_dealt
 
     # 2. Damage taken (-1.0 per point of health or armor lost)
     prev_pool = self.prev_stats["health"] + self.prev_stats["armor"]
@@ -481,9 +481,11 @@ class DoomCampaignEnv(gym.Env):
       self.visited_tiles.add(curr_tile)
       reward += 2.0
 
-      if self.steps_since_use <= 30 and self.door_bonus_cooldown == 0:
-        reward += 10.0
-        self.door_bonus_cooldown = 50
+      if self.steps_since_use >= 30 and self.door_bonus_cooldown == 0:
+        reward += 50.0
+        self.door_bonus_cooldown = 100
+      else:
+        reward -= 10.0
 
     info = {
         "map": self.current_map,
@@ -493,7 +495,7 @@ class DoomCampaignEnv(gym.Env):
         "armor": curr["armor"],
     }
     self.prev_stats = curr
-    return self._get_obs(curr), float(reward * 0.01), terminated, truncated, info
+    return self._get_obs(curr), float(reward * 0.02), terminated, truncated, info
 
   def close(self):
     self.game.close()
@@ -559,7 +561,7 @@ def train(
       features_extractor_class=DoomMultiModalExtractor,
       features_extractor_kwargs=dict(cnn_dim=384, stats_dim=64),
       lstm_hidden_size=256,
-      n_lstm_layers=1,
+      n_lstm_layers=2,
       shared_lstm=False,
       enable_critic_lstm=True,
       net_arch=dict(pi=[128], vf=[128]),
@@ -706,7 +708,7 @@ if __name__ == "__main__":
   )
   parser.add_argument("--mode", choices=["train", "play"], default="train")
   parser.add_argument("--steps", type=int, default=1_500_000)
-  parser.add_argument("--max-steps", type=int, default=2000)
+  parser.add_argument("--max-steps", type=int, default=3000)
   parser.add_argument("--envs", type=int, default=4)
   parser.add_argument("--episodes", type=int, default=None)
   parser.add_argument("--model", type=str, default=None)

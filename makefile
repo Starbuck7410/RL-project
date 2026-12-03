@@ -2,7 +2,7 @@ RUN    ?= uv run
 SCRIPT ?= doom.py
 WAD    ?= DOOM.WAD
 MAPS   ?= E1M1 E1M2 E1M3
-STEPS  ?= 3000000
+STEPS  ?= 10000000
 ENVS   ?= 4
 MODEL  ?=
 
