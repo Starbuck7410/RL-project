@@ -2,7 +2,7 @@ import gymnasium as gym
 from gymnasium.wrappers import GrayscaleObservation, ResizeObservation
 from stable_baselines3 import PPO
 from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
-from stable_baselines3.common.vec_env import DummyVecEnv, VecFrameStack
+from stable_baselines3.common.vec_env import DummyVecEnv, VecFrameStack, VecMonitor
 import torch as th
 import torch.nn as nn
 from vizdoom import gymnasium_wrapper  # Registers ViZDoom envs
@@ -27,11 +27,11 @@ class CustomViZDoomCNN(BaseFeaturesExtractor):
     n_input_channels = observation_space.shape[0]
 
     self.cnn = nn.Sequential(
-        nn.Conv2d(n_input_channels, 32, kernel_size=8, stride=4, padding=0),
+        nn.Conv2d(n_input_channels, 32, kernel_size=8, stride=4, padding=0), # gives 32x20x20
         nn.ReLU(),
-        nn.Conv2d(32, 64, kernel_size=4, stride=2, padding=0),
+        nn.Conv2d(32, 64, kernel_size=4, stride=2, padding=0), # gives 64x9x9
         nn.ReLU(),
-        nn.Conv2d(64, 128, kernel_size=3, stride=1, padding=0),
+        nn.Conv2d(64, 128, kernel_size=3, stride=1, padding=0), # gives 128x7x7
         nn.ReLU(),
         nn.Flatten(),
     )
@@ -59,8 +59,19 @@ class ImageOnlyWrapper(gym.ObservationWrapper):
     return obs["screen"]
 
 
+# Each agent decision is repeated for 4 game tics. This makes episodes 4x
+# shorter in steps, so rewards (like a kill) are much easier to learn from.
+# check.py must use the same value.
+FRAME_SKIP = 4
+
+# Actions in VizdoomBasic-v1: 0 = do nothing, 1 = shoot, 2 = right, 3 = left
+NUM_ENVS = 8  # parallel copies of the game: more varied data per update
+
+
 def build_cnn_env(render_mode=None):
-  env = gym.make("VizdoomBasic-v1", render_mode=render_mode)
+  env = gym.make(
+      "VizdoomBasic-v1", render_mode=render_mode, frame_skip=FRAME_SKIP
+  )
   env = ImageOnlyWrapper(env)
   env = ResizeObservation(env, (84, 84))
   env = GrayscaleObservation(env, keep_dim=True)
@@ -70,7 +81,11 @@ def build_cnn_env(render_mode=None):
 if __name__ == "__main__":
   verify_cuda()
 
-  train_env = DummyVecEnv([lambda: build_cnn_env(render_mode=None)])
+  train_env = DummyVecEnv(
+      [lambda: build_cnn_env(render_mode=None) for _ in range(NUM_ENVS)]
+  )
+  # VecMonitor records episode rewards, so training prints ep_rew_mean
+  train_env = VecMonitor(train_env)
   train_env = VecFrameStack(train_env, n_stack=4)
 
   policy_kwargs = dict(
@@ -84,10 +99,14 @@ if __name__ == "__main__":
       "CnnPolicy",
       train_env,
       policy_kwargs=policy_kwargs,
+      n_steps=256,  # per env, so 8 x 256 = 2048 steps per update
+      batch_size=256,
+      ent_coef=0.01,  # keeps exploring, so it doesn't settle on "never shoot"
       device="cuda",
       verbose=1,
   )
 
   print(f"Model device: {model.device}")
-  model.learn(total_timesteps=50_000)
+  # Watch ep_rew_mean in the log: it should climb from about -150 to +70 or more
+  model.learn(total_timesteps=400_000)
   model.save("vizdoom_cnn_ppo")
