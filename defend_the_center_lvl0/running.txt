@@ -1,0 +1,10 @@
+1. Train 
+python train_dtc.py --seed 0 --steps 300000
+or python train_dtc.py --seed 0
+
+2.Evaluate 
+python eval_levels.py runs/ppo_seed0/best_model.zip --episodes 20
+
+3. Watch (optional)
+python watch.py runs/ppo_seed0/best_model.zip
+python watch.py runs/ppo_seed0/best_model.zip --level DefendTheCenterLevel1_6-v0

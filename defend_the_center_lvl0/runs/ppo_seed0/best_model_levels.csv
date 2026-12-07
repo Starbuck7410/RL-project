@@ -1,0 +1,9 @@
+level,change,type,frames_mean,frames_std,kills_mean,reward_mean,episodes
+DefendTheCenterLevel0-v0,default,train,1135.4,109.59762771155222,24.15,23.842995,20
+DefendTheCenterLevel1_1-v0,gore,visual,532.8,135.85050607193187,6.3,6.093498,20
+DefendTheCenterLevel1_2-v0,mossy_bricks,visual,509.4,121.62417522844709,5.75,5.4989996,20
+DefendTheCenterLevel1_3-v0,stone_wall,visual,556.6,134.0285044309605,5.8,5.698999,20
+DefendTheCenterLevel1_4-v0,fuzzy_enemies,visual,1381.8,136.3846032365824,22.7,22.394495,20
+DefendTheCenterLevel1_5-v0,resized_enemies,mixed,786.0,205.47505931377657,10.35,10.161997,20
+DefendTheCenterLevel1_6-v0,fast_enemies,gameplay,1384.6,180.21442783528735,22.85,22.326988,20
+DefendTheCenterLevel1_7-v0,flying_enemies,gameplay,561.4,177.07975604229864,6.35,6.2034993,20
